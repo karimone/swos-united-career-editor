@@ -10,7 +10,7 @@ case "$profile" in
   *) echo "Usage: $0 [release|debug]" >&2; exit 1 ;;
 esac
 app="dist/SWOS United Career Editor.app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "target/$profile/swos-career-editor" "$app/Contents/MacOS/swos-career-editor"
 strip -x "$app/Contents/MacOS/swos-career-editor"
 cat > "$app/Contents/Info.plist" <<PLIST
@@ -29,7 +29,9 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>LSMinimumSystemVersion</key><string>11.0</string>
 </dict></plist>
 PLIST
-cp LICENSE "$app/Contents/LICENSE"
+# Remove the legacy misplaced license from a previous local bundle.
+rm -f "$app/Contents/LICENSE"
+cp LICENSE "$app/Contents/Resources/LICENSE"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 ditto -c -k --keepParent "$app" "dist/SWOS-United-Career-Editor-v${version}-macOS-$(uname -m).zip"
