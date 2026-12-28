@@ -1,0 +1,6 @@
+/target/
+/dist/
+*.CAR
+*.car
+*.bak.*
+*.tmp.*
