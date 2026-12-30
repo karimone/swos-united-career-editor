@@ -22,6 +22,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>CFBundleName</key><string>SWOS United Career Editor</string>
 <key>CFBundleDisplayName</key><string>SWOS United Career Editor</string>
 <key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleIconFile</key><string>AppIcon.icns</string>
 <key>CFBundleShortVersionString</key><string>${version}</string>
 <key>CFBundleVersion</key><string>${version}</string>
 <key>NSHumanReadableCopyright</key><string>Karim Norman Gorjux (karim@gorjux.net)</string>
@@ -32,6 +33,7 @@ PLIST
 # Remove the legacy misplaced license from a previous local bundle.
 rm -f "$app/Contents/LICENSE"
 cp LICENSE "$app/Contents/Resources/LICENSE"
+cp assets/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 ditto -c -k --keepParent "$app" "dist/SWOS-United-Career-Editor-v${version}-macOS-$(uname -m).zip"

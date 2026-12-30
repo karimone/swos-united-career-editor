@@ -1,4 +1,9 @@
+use crate::boost::{Benchmarks, Peer};
 use crate::json::{self, Node, Result};
+use crate::{
+    finance::{Finance, Projection},
+    players,
+};
 use std::{
     collections::BTreeMap,
     fs,
@@ -27,16 +32,25 @@ pub struct Player {
     pub cards: i64,
     pub skills: [i64; 7],
     pub price: i64,
+    pub nationality: Option<i64>,
+    pub form: Option<i64>,
+    pub flags: i64,
+    pub weekly_wage: Option<i64>,
+    pub goals: Option<[i64; 4]>,
 }
 #[derive(Default, Clone)]
 pub struct Cheats {
     pub balance: Option<i64>,
     pub heal: bool,
+    pub reset_form: bool,
     pub cards: bool,
     pub transfers: Option<i64>,
     pub ffp: bool,
     pub player_edits: BTreeMap<usize, PlayerEdit>,
+    pub shirt_edits: BTreeMap<usize, i64>,
     pub recover_players: std::collections::BTreeSet<usize>,
+    pub reset_form_players: std::collections::BTreeSet<usize>,
+    pub weekly_cost_limit: Option<i64>,
 }
 impl Player {
     pub fn unavailable(&self) -> bool {
@@ -57,6 +71,9 @@ pub struct Save {
     pub quota: i64,
     pub ffp: bool,
     pub players: Vec<Player>,
+    pub ignored_slots: usize,
+    pub boost_benchmarks: Benchmarks,
+    pub finance: Option<Finance>,
 }
 fn field<'a>(n: &'a Node, k: &str) -> Result<&'a Node> {
     n.get(k).ok_or_else(|| format!("Missing field: {k}"))
@@ -79,17 +96,110 @@ fn text<'a>(n: &'a Node, k: &str) -> Result<&'a str> {
 fn team_players(n: &Node) -> Result<&[Node]> {
     arr(n, "players")
 }
-fn player_nodes(root: &Node) -> Result<Vec<(&Node, bool)>> {
+fn player_nodes<'a>(root: &'a Node, source: &str) -> Result<(Vec<(&'a Node, bool)>, usize)> {
     let p = team_players(field(root, "career_team")?)?;
     let reserves = arr(root, "career_team_reserves")?;
     let mut out: Vec<_> = p.iter().map(|p| (p, false)).collect();
     out.extend(reserves.iter().map(|p| (p, true)));
-    Ok(out)
+    // The game keeps fixed-size storage. Names beyond career_num_players are
+    // stale slots, not squad members (confirmed in SALUZZO and national careers).
+    let mut ignored = 0;
+    if let Some(count) = root
+        .get("career_scalars")
+        .and_then(|n| n.get("career_num_players"))
+    {
+        let count = count
+            .int(source)
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|v| *v <= out.len())
+            .ok_or("Invalid career_num_players")?;
+        ignored = out[count..].iter().filter(|(n, _)| active(n)).count();
+        out.truncate(count);
+    }
+    Ok((out, ignored))
 }
 fn active(n: &Node) -> bool {
     n.get("player_name")
         .and_then(Node::text)
         .is_some_and(|v| !v.trim().is_empty() && !v.starts_with("*ERR*"))
+}
+fn collect_benchmarks(root: &Node, source: &str) -> Benchmarks {
+    let mut b = Benchmarks::default();
+    let Some(team) = root.get("career_team").and_then(|n| n.get("team")) else {
+        return b;
+    };
+    let Ok(country) = int(team, "country_number", source) else {
+        return b;
+    };
+    let Ok(own_id) = int(team, "global_team_number", source) else {
+        return b;
+    };
+    b.current = root
+        .get("career_scalars")
+        .and_then(|n| int(n, "career_team_league", source).ok())
+        .or_else(|| int(team, "league", source).ok());
+    let mut seen = std::collections::BTreeSet::new();
+    for key in ["selected_teams", "selected_teams_parked", "tmd_teams"] {
+        let Some(teams) = root.get(key).and_then(Node::array) else {
+            continue;
+        };
+        for t in teams {
+            let Some(meta) = t.get("team") else {
+                continue;
+            };
+            let (Ok(c), Ok(id), Ok(league)) = (
+                int(meta, "country_number", source),
+                int(meta, "global_team_number", source),
+                int(meta, "league", source),
+            ) else {
+                continue;
+            };
+            if country != c || id == own_id || seen.contains(&id) || id < 0 || league < 0 {
+                continue;
+            }
+            let Ok(nodes) = team_players(t) else {
+                continue;
+            };
+            let mut peers = Vec::new();
+            for n in nodes.iter().filter(|n| active(n)) {
+                let (Ok(position), Ok(price)) =
+                    (int(n, "position", source), int(n, "price", source))
+                else {
+                    continue;
+                };
+                let mut skills = [0; 7];
+                let mut valid = true;
+                for (i, k) in SKILLS.iter().enumerate() {
+                    match int(n, k, source) {
+                        Ok(v) if (0..=15).contains(&v) => skills[i] = v,
+                        _ => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if valid && (0..=7).contains(&position) && (0..=49).contains(&price) {
+                    peers.push(Peer {
+                        position,
+                        skills,
+                        price,
+                    });
+                }
+            }
+            if peers.len() >= 11 {
+                seen.insert(id);
+                b.leagues.entry(league).or_default().teams.push(peers);
+                if let Ok(name) = text(meta, "team_name") {
+                    b.club_names
+                        .entry(league)
+                        .or_default()
+                        .push(name.to_owned());
+                }
+            }
+        }
+    }
+    b.leagues.retain(|_, l| l.teams.len() >= 3);
+    b
 }
 impl Save {
     pub fn open(path: &Path) -> Result<Self> {
@@ -112,7 +222,15 @@ impl Save {
         let ffp = int(field(&root, "ffp")?, "on", &source)? != 0;
         let club = text(field(field(&root, "career_team")?, "team")?, "team_name")?.to_owned();
         let mut players = Vec::new();
-        for (n, reserve) in player_nodes(&root)?.into_iter().filter(|(n, _)| active(n)) {
+        let (nodes, ignored_slots) = player_nodes(&root, &source)?;
+        let wages = scalars
+            .get("weekly_wage_by_player_index")
+            .and_then(Node::array);
+        for (slot, (n, reserve)) in nodes
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (n, _))| active(n))
+        {
             let mut skills = [0; 7];
             for (i, k) in SKILLS.iter().enumerate() {
                 skills[i] = int(n, k, &source)?;
@@ -127,11 +245,38 @@ impl Save {
                 cards: int(n, "cards", &source)?,
                 skills,
                 price: int(n, "price", &source)?,
+                nationality: n.get("nationality").and_then(|v| v.int(&source)),
+                form: n.get("form").and_then(|v| v.int(&source)),
+                flags: n.get("flags").and_then(|v| v.int(&source)).unwrap_or(0),
+                weekly_wage: wages.and_then(|a| a.get(slot)).and_then(|v| v.int(&source)),
+
+                goals: n.get("goal_stats").and_then(Node::array).and_then(|a| {
+                    let values: Vec<_> = a
+                        .iter()
+                        .map(|v| v.int(&source))
+                        .collect::<Option<Vec<_>>>()?;
+                    values.try_into().ok()
+                }),
             });
         }
         if players.is_empty() {
             return Err("No career players".into());
         }
+        let boost_benchmarks = collect_benchmarks(&root, &source);
+        let scalar = |k| scalars.get(k).and_then(|v| v.int(&source));
+        let finance = if scalar("is_national_team") == Some(1) {
+            None
+        } else {
+            scalar("total_team_value")
+                .zip(scalar("team_value_divisor"))
+                .map(|(total, divisor)| Finance {
+                    total,
+                    divisor,
+                    wage_divisor: scalar("wage_scaling_divisor").unwrap_or(0),
+                    weekly_wages: scalar("weekly_player_wages").unwrap_or(0),
+                    weekly_running: scalar("weekly_running_costs").unwrap_or(0),
+                })
+        };
         Ok(Self {
             path,
             source,
@@ -141,7 +286,97 @@ impl Save {
             quota,
             ffp,
             players,
+            ignored_slots,
+            boost_benchmarks,
+            finance,
         })
+    }
+    pub fn projection(&self, c: &Cheats) -> Option<Projection> {
+        self.finance?
+            .project(self.players.iter().enumerate().map(|(i, p)| {
+                let price = c.player_edits.get(&i).map_or(p.price, |v| v.price);
+                let form = if (c.reset_form || c.reset_form_players.contains(&i))
+                    && players::form_can_reset(p.form, p.flags)
+                {
+                    Some(0)
+                } else {
+                    p.form
+                };
+                players::forecast_value(price, form, p.flags)
+            }))
+    }
+    fn financial_changes(&self, c: &Cheats) -> bool {
+        c.reset_form
+            || !c.reset_form_players.is_empty()
+            || c.player_edits
+                .iter()
+                .any(|(i, v)| self.players.get(*i).is_some_and(|p| p.price != v.price))
+    }
+    pub fn safe_divisor(&self, c: &Cheats) -> Option<i64> {
+        let f = self.finance?;
+        let projected = if self.financial_changes(c) {
+            self.projection(c).map_or(f.total, |p| p.team_value)
+        } else {
+            f.total
+        };
+        Some(f.required_divisor(projected))
+    }
+    pub fn limit_boost(&self, mut edit: PlayerEdit, i: usize, c: &Cheats) -> PlayerEdit {
+        let Some(f) = self.finance else {
+            return edit;
+        };
+        let base = c
+            .player_edits
+            .get(&i)
+            .map_or(self.players[i].price, |e| e.price);
+        if edit.price <= base {
+            return edit;
+        }
+        let mut candidate = c.clone();
+        while edit.price > base {
+            candidate.player_edits.insert(i, edit.clone());
+            let Some(p) = self.projection(&candidate) else {
+                break;
+            };
+            if f.safe_for_boost(p.team_value)
+                && c.weekly_cost_limit.is_none_or(|cap| p.total() <= cap)
+            {
+                break;
+            }
+            edit.price -= 1;
+        }
+        edit
+    }
+    pub fn effective_players(&self, c: &Cheats) -> Vec<Player> {
+        self.players
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let mut p = p.clone();
+                if let Some(e) = c.player_edits.get(&i) {
+                    p.price = e.price;
+                    p.skills = e.skills;
+                }
+                p
+            })
+            .collect()
+    }
+    pub fn limit_team_boost(&self, plan: &mut crate::boost::Plan, c: &Cheats) {
+        let effective = self.effective_players(c);
+        let mut queued = c.clone();
+        for (&i, e) in plan.edits.iter_mut() {
+            *e = self.limit_boost(e.clone(), i, &queued);
+            queued.player_edits.insert(i, e.clone());
+        }
+        plan.edits
+            .retain(|&i, e| e.price != effective[i].price || e.skills != effective[i].skills);
+        plan.value_after = effective
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                crate::boost::value(plan.edits.get(&i).map_or(p.price, |e| e.price)).unwrap_or(0)
+            })
+            .sum();
     }
     pub fn render(&self, c: &Cheats) -> Result<(String, usize)> {
         let mut p = Patch {
@@ -149,6 +384,23 @@ impl Save {
             changes: BTreeMap::new(),
         };
         let scalars = field(&self.root, "career_scalars")?;
+        if self.financial_changes(c) {
+            if let (Some(cap), Some(estimate)) = (c.weekly_cost_limit, self.projection(c)) {
+                // Allow cost-reducing changes even where the starting squad already exceeds the cap.
+                let baseline = self.projection(&Cheats::default()).map_or(0, |v| v.total());
+                if estimate.total() > cap && estimate.total() > baseline {
+                    return Err(format!("Estimated weekly cost €{} exceeds budget €{}. Reduce prices or raise the limit.",estimate.total(),cap));
+                }
+            }
+        }
+        if let (Some(f), Some(divisor)) = (self.finance, self.safe_divisor(c)) {
+            if divisor != f.divisor {
+                if !(1..=65535).contains(&divisor) {
+                    return Err("Financial safety divisor is out of range".into());
+                }
+                p.set(scalars, "team_value_divisor", divisor)?;
+            }
+        }
         if let Some(b) = c.balance {
             if !(0..=100_000_000).contains(&b) {
                 return Err("Balance must be 0–100 million".into());
@@ -174,8 +426,24 @@ impl Save {
             p.set(f, "on", 0)?;
             p.set(f, "block", 0)?;
         }
+        // Existing duplicate numbers can occur in game saves. Never introduce a new
+        // collision, but allow users to repair a pre-existing one or swap two numbers.
+        for (&i, &number) in &c.shirt_edits {
+            let player = self.players.get(i).ok_or("Unknown player index")?;
+            if !(1..=99).contains(&number) {
+                return Err("Shirt number must be 1–99".into());
+            }
+            if number != player.shirt
+                && self.players.iter().enumerate().any(|(j, p)| {
+                    j != i && c.shirt_edits.get(&j).copied().unwrap_or(p.shirt) == number
+                })
+            {
+                return Err(format!("Shirt number {number} is already in use. Choose another number or queue a swap."));
+            }
+        }
         // Only career players are canonical. Update same-club mirrors only for unique name matches.
-        let canonical: Vec<_> = player_nodes(&self.root)?
+        let canonical: Vec<_> = player_nodes(&self.root, &self.source)?
+            .0
             .into_iter()
             .filter(|(n, _)| active(n))
             .map(|(n, _)| n)
@@ -214,6 +482,7 @@ impl Save {
                 mirrors.extend(a.iter().filter(|x| active(x)));
             }
         }
+        let before_players = p.changes.len();
         for (i, node) in canonical.iter().enumerate() {
             let name = &self.players[i].name;
             let unique = self.players.iter().filter(|x| x.name == *name).count() == 1;
@@ -221,6 +490,11 @@ impl Save {
                 unique && n.get("player_name").and_then(Node::text) == Some(name.as_str())
             }));
             for n in copies {
+                if let Some(&number) = c.shirt_edits.get(&i) {
+                    if number != self.players[i].shirt {
+                        p.set(n, "shirt_number", number)?;
+                    }
+                }
                 if c.heal || c.recover_players.contains(&i) {
                     p.set(n, "injury", 0)?;
                     p.set(n, "status_bucket", 0)?;
@@ -228,19 +502,63 @@ impl Save {
                 if c.cards {
                     p.set(n, "cards", 0)?;
                 }
+                // Only the confirmed per-player field, not the undocumented
+                // career-wide modifier array or cached match value.
+                if (c.reset_form || c.reset_form_players.contains(&i))
+                    && players::form_can_reset(self.players[i].form, self.players[i].flags)
+                    && players::form_can_reset(
+                        n.get("form").and_then(|v| v.int(&self.source)),
+                        n.get("flags")
+                            .and_then(|v| v.int(&self.source))
+                            .unwrap_or(0),
+                    )
+                {
+                    p.set(n, "form", 0)?;
+                }
                 if let Some(e) = c.player_edits.get(&i) {
                     if self.players[i].position != 0 {
-                        for (k, v) in SKILLS.iter().zip(e.skills) {
+                        for ((k, v), old) in SKILLS.iter().zip(e.skills).zip(self.players[i].skills)
+                        {
                             if !(0..=15).contains(&v) {
                                 return Err("Skill must be 0–15".into());
                             }
-                            p.set(n, k, v)?;
+                            if v != old {
+                                p.set(n, k, v)?;
+                            }
                         }
                     }
                     if !(0..=49).contains(&e.price) {
                         return Err("Price code must be 0–49".into());
                     }
-                    p.set(n, "price", e.price)?;
+                    if e.price != self.players[i].price {
+                        p.set(n, "price", e.price)?;
+                    }
+                }
+            }
+        }
+        if p.changes.len() > before_players {
+            if team.get("player_values_dirty").is_some() {
+                p.set(team, "player_values_dirty", 1)?;
+            }
+            for key in [
+                "current_team",
+                "selected_teams",
+                "selected_teams_parked",
+                "tmd_teams",
+            ] {
+                if let Some(n) = self.root.get(key) {
+                    let list: Vec<&Node> = n
+                        .array()
+                        .map(|a| a.iter().collect())
+                        .unwrap_or_else(|| vec![n]);
+                    for t in list.into_iter().filter(|t| same_club(t)) {
+                        if let Some(meta) = t
+                            .get("team")
+                            .filter(|t| t.get("player_values_dirty").is_some())
+                        {
+                            p.set(meta, "player_values_dirty", 1)?;
+                        }
+                    }
                 }
             }
         }
@@ -335,7 +653,7 @@ mod tests {
     use super::*;
     fn player(name: &str) -> String {
         format!(
-            r#"{{"player_name":"{name}","shirt_number":1,"position":7,"status_bucket":7,"injury":3,"cards":2,"passing":5,"velocity":6,"heading":7,"tackling":8,"control":9,"speed":10,"finishing":11,"price":12,"other":99}}"#
+            r#"{{"player_name":"{name}","shirt_number":1,"position":7,"status_bucket":7,"injury":3,"cards":2,"passing":5,"velocity":6,"heading":7,"tackling":8,"control":9,"speed":10,"finishing":11,"price":12,"nationality":18,"form":-12,"goal_stats":[5,2,0,0],"other":99}}"#
         )
     }
     fn team(id: i64, name: &str, player_name: &str) -> String {
@@ -382,12 +700,142 @@ mod tests {
         assert!(n.players.iter().all(|p| !p.unavailable() && p.cards == 0));
         assert_eq!(n.players[0].skills, [15; 7]);
         assert_eq!(n.players[0].price, 49);
+        assert_eq!(n.players[0].nationality, Some(18));
+        assert_eq!(n.players[0].goals, Some([5, 2, 0, 0]));
+        assert_eq!(n.players[0].form, Some(-12));
         assert_eq!(n.players[1].price, 12);
         assert!(out.contains(&team(2, "Away", "A")));
         assert!(out.contains(r#""other":42"#));
         assert!(out.contains(r#""fine":2000"#));
         assert!(out.contains(r#""old_balance":99900000"#));
         assert_eq!(n.render(&Cheats::default()).unwrap(), (out, 0));
+    }
+    #[test]
+    fn ignores_stale_named_slots_even_when_patching() {
+        let source = fixture().replace(
+            r#""new_balance":3000000"#,
+            r#""career_num_players":1,"new_balance":3000000"#,
+        );
+        let s = Save::from_source("test.CAR".into(), source).unwrap();
+        assert_eq!(s.players.len(), 1);
+        assert_eq!(s.ignored_slots, 1);
+        let (out, _) = s.render(&all()).unwrap();
+        assert!(out.contains(&player("B"))); // entire reserve record untouched
+        let n = Save::from_source("test.CAR".into(), out).unwrap();
+        assert_eq!(n.players.len(), 1);
+        assert_eq!(n.ignored_slots, 1);
+    }
+    #[test]
+    fn reset_form_and_status_are_independent() {
+        let s = Save::from_source("test.CAR".into(), fixture()).unwrap();
+        let mut c = Cheats::default();
+        c.reset_form_players.insert(0);
+        let (out, _) = s.render(&c).unwrap();
+        let n = Save::from_source("test.CAR".into(), out.clone()).unwrap();
+        assert_eq!(n.players[0].form, Some(0));
+        assert_eq!(n.players[1].form, Some(-12));
+        assert_eq!(n.players[0].status, 7);
+        assert_eq!(n.players[0].injury, 3);
+        assert_eq!(n.players[0].cards, 2);
+        assert_eq!(n.players[0].price, 12);
+        assert_eq!(n.players[0].goals, Some([5, 2, 0, 0]));
+        assert!(out.contains(&team(2, "Away", "A")));
+        c.reset_form_players.clear();
+        c.recover_players.insert(0);
+        let n = Save::from_source("test.CAR".into(), s.render(&c).unwrap().0).unwrap();
+        assert_eq!(n.players[0].form, Some(-12));
+        assert_eq!(n.players[0].injury, 0);
+        assert_eq!(n.players[0].status, 0);
+        assert_eq!(n.players[0].cards, 2);
+        c.reset_form = true;
+        let n = Save::from_source("test.CAR".into(), s.render(&c).unwrap().0).unwrap();
+        assert!(n.players.iter().all(|p| p.form == Some(0)));
+    }
+    #[test]
+    fn preserves_special_form_and_marks_dirty() {
+        let source = fixture()
+            .replace(r#""form":-12"#, r#""form":-101"#)
+            .replace(
+                r#""global_team_number":1"#,
+                r#""global_team_number":1,"player_values_dirty":0"#,
+            );
+        let s = Save::from_source("test.CAR".into(), source).unwrap();
+        let mut c = Cheats {
+            reset_form: true,
+            ..Default::default()
+        };
+        assert_eq!(s.render(&c).unwrap().1, 0);
+        c.player_edits.insert(
+            0,
+            PlayerEdit {
+                skills: s.players[0].skills,
+                price: 20,
+            },
+        );
+        let n = Save::from_source("test.CAR".into(), s.render(&c).unwrap().0).unwrap();
+        assert_eq!(n.players[0].form, Some(-101));
+        assert_eq!(n.players[0].price, 20);
+        assert_eq!(
+            int(
+                n.root.get("career_team").unwrap().get("team").unwrap(),
+                "player_values_dirty",
+                &n.source
+            )
+            .unwrap(),
+            1
+        );
+    }
+    #[test]
+    fn financial_repair_and_budget_regression() {
+        let source=fixture().replace(r#""new_balance":3000000"#,r#""new_balance":3000000,"total_team_value":22502088,"team_value_divisor":43,"wage_scaling_divisor":72,"weekly_player_wages":312529,"weekly_running_costs":1010000"#);
+        let s = Save::from_source("test.CAR".into(), source).unwrap();
+        let (output, count) = s.render(&Cheats::default()).unwrap();
+        assert_eq!(count, 1);
+        let after = Save::from_source("test.CAR".into(), output).unwrap();
+        assert_eq!(after.finance.unwrap().divisor, 56);
+        assert_eq!(after.balance, s.balance);
+        let mut c = Cheats {
+            weekly_cost_limit: Some(1000),
+            ..Default::default()
+        };
+        let n = crate::boost::individual(
+            s.players[0].position,
+            &PlayerEdit {
+                skills: s.players[0].skills,
+                price: s.players[0].price,
+            },
+        )
+        .unwrap();
+        let limited = s.limit_boost(n, 0, &c);
+        assert_eq!(limited.price, s.players[0].price);
+        assert_ne!(limited.skills, s.players[0].skills);
+        c.player_edits.insert(
+            0,
+            PlayerEdit {
+                skills: s.players[0].skills,
+                price: 48,
+            },
+        );
+        assert!(s.render(&c).is_err());
+    }
+    #[test]
+    fn shirt_change_only_and_duplicate_protection() {
+        let s = Save::from_source("test.CAR".into(), fixture()).unwrap();
+        let mut c = Cheats::default();
+        c.shirt_edits.insert(0, 23);
+        let (out, count) = s.render(&c).unwrap();
+        assert_eq!(count, 3); // career, current, same-club selected mirror
+        let n = Save::from_source("test.CAR".into(), out.clone()).unwrap();
+        assert_eq!(n.players[0].shirt, 23);
+        assert_eq!(n.players[1].shirt, 1);
+        assert_eq!(n.players[0].skills, s.players[0].skills);
+        assert!(out.contains(&team(2, "Away", "A")));
+        c.shirt_edits.insert(1, 23);
+        assert!(s.render(&c).is_err());
+        c.shirt_edits.insert(1, 100);
+        assert!(s.render(&c).is_err());
+        c.shirt_edits.insert(1, 2);
+        assert!(s.render(&c).is_ok());
     }
     #[test]
     fn backups_and_stale_save_protection() {
@@ -459,6 +907,134 @@ mod tests {
         assert_eq!(n.players[0].skills, s.players[0].skills);
         assert_eq!(n.players[0].price, 40);
         assert_eq!(n.players[1].price, 12);
+    }
+    #[test]
+    fn real_save_boost_if_provided() {
+        let Some(path) = std::env::var_os("SWOS_TEST_SAVE") else {
+            return;
+        };
+        let source = fs::read_to_string(&path).unwrap();
+        let s = Save::from_source(PathBuf::from(path), source.clone()).unwrap();
+        let cases = std::iter::once((None, None)).chain(
+            s.boost_benchmarks
+                .leagues
+                .iter()
+                .map(|(n, l)| (Some(*n), Some(l))),
+        );
+        for (code, league) in cases {
+            let plan =
+                crate::boost::plan(&s.players, league, crate::boost::Level::Balanced).unwrap();
+            let cheats = Cheats {
+                player_edits: plan.edits.clone(),
+                ..Default::default()
+            };
+            let (output, count) = s.render(&cheats).unwrap();
+            let after = Save::from_source("preview.CAR".into(), output).unwrap();
+            assert_eq!(after.balance, s.balance);
+            assert_eq!(after.quota, s.quota);
+            assert_eq!(after.players.len(), s.players.len());
+            for (before, after) in s.players.iter().zip(&after.players) {
+                assert_eq!(before.name, after.name);
+                assert_eq!(before.position, after.position);
+                assert_eq!(before.injury, after.injury);
+                assert!(after.price >= before.price);
+                assert!(after.skills.iter().zip(before.skills).all(|(a, b)| *a >= b));
+                if before.position == 0 {
+                    assert_eq!(after.skills, before.skills);
+                    assert!(after.price <= 40 || after.price == before.price);
+                }
+            }
+            println!("Boost {:?}: {} peers, {} players, {count} fields, value {} -> {}, skills {:.2} -> {:.2}",code,plan.peer_teams,plan.edits.len(),plan.value_before,plan.value_after,plan.skills_before,plan.skills_after);
+        }
+        assert_eq!(fs::read_to_string(&s.path).unwrap(), source);
+    }
+
+    #[test]
+    fn real_save_form_reset_if_provided() {
+        let Some(path) = std::env::var_os("SWOS_TEST_SAVE") else {
+            return;
+        };
+        let s = Save::open(Path::new(&path)).unwrap();
+        let Some(i) = s
+            .players
+            .iter()
+            .position(|p| players::form_can_reset(p.form, p.flags) && p.form != Some(0))
+        else {
+            return;
+        };
+        let mut c = Cheats::default();
+        c.reset_form_players.insert(i);
+        let (out, _) = s.render(&c).unwrap();
+        let n = Save::from_source("preview.CAR".into(), out).unwrap();
+        for (j, (a, b)) in s.players.iter().zip(&n.players).enumerate() {
+            assert_eq!(b.form, if i == j { Some(0) } else { a.form });
+            assert_eq!(a.skills, b.skills);
+            assert_eq!(a.price, b.price);
+            assert_eq!(a.status, b.status);
+            assert_eq!(a.injury, b.injury);
+            assert_eq!(a.cards, b.cards);
+            assert_eq!(a.goals, b.goals);
+        }
+        c.reset_form = true;
+        let n = Save::from_source("preview.CAR".into(), s.render(&c).unwrap().0).unwrap();
+        assert!(n
+            .players
+            .iter()
+            .zip(&s.players)
+            .all(|(after, before)| after.form
+                == if players::form_can_reset(before.form, before.flags) {
+                    Some(0)
+                } else {
+                    before.form
+                }));
+        // Array of undocumented modifiers is byte-for-byte unchanged.
+        let read_modifiers = |save: &Save| {
+            save.root
+                .get("career_scalars")
+                .and_then(|v| v.get("player_form_modifiers"))
+                .map(|n| save.source[n.span.clone()].to_owned())
+        };
+        assert_eq!(read_modifiers(&s), read_modifiers(&n));
+    }
+    #[test]
+    fn real_save_individual_boost_if_provided() {
+        let Some(path) = std::env::var_os("SWOS_TEST_SAVE") else {
+            return;
+        };
+        let s = Save::open(Path::new(&path)).unwrap();
+        let (i, edit) = s
+            .players
+            .iter()
+            .enumerate()
+            .find_map(|(i, p)| {
+                crate::boost::individual(
+                    p.position,
+                    &PlayerEdit {
+                        skills: p.skills,
+                        price: p.price,
+                    },
+                )
+                .map(|e| (i, e))
+            })
+            .unwrap();
+        let mut c = Cheats::default();
+        c.player_edits.insert(i, edit.clone());
+        let (out, _) = s.render(&c).unwrap();
+        let after = Save::from_source("preview.CAR".into(), out).unwrap();
+        for (j, (a, b)) in s.players.iter().zip(&after.players).enumerate() {
+            assert_eq!(a.name, b.name);
+            assert_eq!(a.nationality, b.nationality);
+            assert_eq!(a.goals, b.goals);
+            assert_eq!(a.form, b.form);
+            assert_eq!(a.injury, b.injury);
+            if i == j {
+                assert_eq!(b.skills, edit.skills);
+                assert_eq!(b.price, edit.price);
+            } else {
+                assert_eq!(a.skills, b.skills);
+                assert_eq!(a.price, b.price);
+            }
+        }
     }
     #[test]
     fn real_save_copy_if_provided() {
