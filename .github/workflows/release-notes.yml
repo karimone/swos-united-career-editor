@@ -1,0 +1,37 @@
+name: Update release notes
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/release-notes/**'
+      - '.github/workflows/release-notes.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  notes:
+    runs-on: ubuntu-24.04
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update description of the current published version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          TAG="v$VERSION"
+          NOTES=".github/release-notes/$TAG.md"
+          if [[ ! -f "$NOTES" ]]; then
+            echo "No custom release notes for $TAG."
+            exit 0
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG does not exist yet; the build workflow will use its notes."
+            exit 0
+          fi
+          gh release edit "$TAG" --notes-file "$NOTES"

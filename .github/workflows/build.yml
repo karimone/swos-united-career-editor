@@ -112,6 +112,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           pattern: swos-editor-*
@@ -138,8 +139,14 @@ jobs:
             echo "Release $TAG already exists. Refusing to replace published assets."
             exit 0
           fi
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            gh release create "$TAG" release/* --verify-tag --generate-notes --title "SWOS United Career Editor $TAG"
+          NOTES=".github/release-notes/$TAG.md"
+          if [[ -f "$NOTES" ]]; then
+            notes_args=(--notes-file "$NOTES")
           else
-            gh release create "$TAG" release/* --target "$GITHUB_SHA" --generate-notes --title "SWOS United Career Editor $TAG"
+            notes_args=(--generate-notes)
+          fi
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            gh release create "$TAG" release/* --verify-tag "${notes_args[@]}" --title "SWOS United Career Editor $TAG"
+          else
+            gh release create "$TAG" release/* --target "$GITHUB_SHA" "${notes_args[@]}" --title "SWOS United Career Editor $TAG"
           fi

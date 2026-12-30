@@ -1,8 +1,10 @@
-# SWOS United Career Editor v0.4
+# SWOS United Career Editor
 
 **Author:** Karim Norman Gorjux (karim@gorjux.net)
 
 A native Rust desktop editor for **offline** SWOS United career saves (JSON schema 3). Built with egui/eframe. No Python or jq is required. This is an independent project, not affiliated with SWOS United.
+
+[Download the latest release (Windows, Linux and macOS)](https://github.com/karimone/swos-united-career-editor/releases/latest)
 
 ## Compatibility
 
@@ -146,14 +148,16 @@ The included `.github/workflows/build.yml` builds and tests on native macOS, Lin
 ## Releases and license
 
 All pushes to main and pull requests build and run tests. Pushing a version tag
-matching Cargo.toml (for example `v0.4.0`) builds Linux x86_64, Windows x86_64,
+matching Cargo.toml (for example `v0.5.1`) builds Linux x86_64, Windows x86_64,
 macOS Apple Silicon and macOS Intel in parallel. Once all four jobs succeed,
 the publish job attaches the archives and SHA256 checksums to a GitHub Release.
+Version-specific release notes can be written to `.github/release-notes/vX.Y.Z.md`. Publishing uses these notes when present; updating the notes for the current version on main also updates the published description without replacing its downloads.
+
 GitHub-hosted macOS builds are ad-hoc signed, not notarized. The manual workflow also supports publishing the current version from main by enabling its publish input.
 
 ```sh
-git tag -a v0.4.0 -m "SWOS United Career Editor v0.4.0"
-git push origin v0.4.0
+git tag -a vX.Y.Z -m "SWOS United Career Editor vX.Y.Z"
+git push origin vX.Y.Z
 ```
 
 Released under the MIT license. See LICENSE.
