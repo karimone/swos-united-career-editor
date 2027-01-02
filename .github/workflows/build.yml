@@ -146,7 +146,7 @@ jobs:
             notes_args=(--generate-notes)
           fi
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            gh release create "$TAG" release/* --verify-tag "${notes_args[@]}" --title "SWOS United Career Editor $TAG"
+            gh release create "$TAG" release/* --verify-tag "${notes_args[@]}" --title "$TAG"
           else
-            gh release create "$TAG" release/* --target "$GITHUB_SHA" "${notes_args[@]}" --title "SWOS United Career Editor $TAG"
+            gh release create "$TAG" release/* --target "$GITHUB_SHA" "${notes_args[@]}" --title "$TAG"
           fi

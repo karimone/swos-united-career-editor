@@ -1,4 +1,4 @@
-name: Update release notes
+name: Update release metadata
 
 on:
   push:
@@ -7,6 +7,9 @@ on:
       - '.github/release-notes/**'
       - '.github/workflows/release-notes.yml'
   workflow_dispatch:
+  workflow_run:
+    workflows: ["Build and publish releases"]
+    types: [completed]
 
 permissions:
   contents: write
@@ -14,9 +17,18 @@ permissions:
 jobs:
   notes:
     runs-on: ubuntu-24.04
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success'))
     steps:
       - uses: actions/checkout@v4
+      - name: Simplify legacy release titles
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          gh release list --limit 100 --json tagName,name,isDraft | jq -r '.[] | select(.isDraft == false and .name == ("SWOS United Career Editor " + .tagName)) | .tagName' | while IFS= read -r tag; do
+            gh release edit "$tag" --title "$tag"
+          done
       - name: Update description of the current published version
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -34,4 +46,4 @@ jobs:
             echo "Release $TAG does not exist yet; the build workflow will use its notes."
             exit 0
           fi
-          gh release edit "$TAG" --notes-file "$NOTES"
+          gh release edit "$TAG" --title "$TAG" --notes-file "$NOTES"
