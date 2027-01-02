@@ -16,6 +16,30 @@ pub struct Projection {
     pub running: i64,
     pub team_value: i64,
 }
+#[derive(Clone, Debug)]
+pub struct WagePlan {
+    pub changes: Vec<(usize, i64)>,
+    pub projection: Projection,
+    pub skipped: usize,
+}
+pub fn stock_wage(base_k: i64, percent: i64, divisor: i64) -> Option<i64> {
+    if !(1..=65_535).contains(&divisor)
+        || !(0..=19_000).contains(&base_k)
+        || !(0..=100).contains(&percent)
+    {
+        return None;
+    }
+    let wage = (base_k * percent / 100 * 1000 / 768 * 96) / divisor;
+    // Do not introduce a 16-bit division overflow or wrapped wage.
+    (wage <= 65_535).then_some(wage)
+}
+pub fn stock_running(team_value: i64, divisor: i64) -> Option<i64> {
+    if !(1..=65_535).contains(&divisor) || !(0..=65_535_999).contains(&team_value) {
+        return None;
+    }
+    let running = ((team_value / 1000 * 207 / 6144) * 96 / divisor) * 1000;
+    Some(running)
+}
 impl Projection {
     pub fn total(self) -> i64 {
         self.wages + self.running
@@ -74,6 +98,23 @@ impl Finance {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stock_wage_rounding_and_special_status() {
+        assert_eq!(stock_wage(110, 100, 72), Some(190));
+        assert_eq!(stock_wage(110, 66, 72), Some(124));
+        assert_eq!(stock_wage(110, 33, 72), Some(61));
+        assert_eq!(
+            crate::players::wage_base_k(9, Some(-102), 0, Some(0)),
+            Some((110, 66))
+        );
+        assert_eq!(
+            crate::players::wage_base_k(9, Some(155), 0, Some(0)),
+            Some((110, 33))
+        );
+        assert_eq!(crate::players::wage_base_k(9, Some(0), 2, None), None);
+        assert_eq!(stock_running(22_646_160, 72), Some(1_016_000));
+        assert_eq!(stock_running(66_000_000, 72), None);
+    }
     #[test]
     fn saluzzo_regression() {
         let f = Finance {

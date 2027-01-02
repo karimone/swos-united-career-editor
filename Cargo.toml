@@ -1,6 +1,6 @@
 [package]
 name = "swos-career-editor"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 authors = ["Karim Norman Gorjux <karim@gorjux.net>"]
 description = "SWOS United career save editor with cached player reference"

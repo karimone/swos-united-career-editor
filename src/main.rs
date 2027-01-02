@@ -111,6 +111,50 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
+    if args.first().is_some_and(|a| a == "--recalculate-wages") {
+        let result = (|| -> Result<(), String> {
+            let path = args
+                .get(1)
+                .ok_or("Usage: --recalculate-wages FILE.CAR [--apply]")?;
+            if args.len() > 3 || args.get(2).is_some_and(|a| a != "--apply") {
+                return Err("Usage: --recalculate-wages FILE.CAR [--apply]".into());
+            }
+            let s = Save::open(Path::new(path))?;
+            let c = Cheats {
+                recalculate_wages: true,
+                ..Default::default()
+            };
+            let p = s.wage_plan(&c)?;
+            let f = s.finance.unwrap();
+            println!(
+                "{}: weekly wages {} -> {}; seasonal {} -> {}; running {} -> {}; {} skipped",
+                s.club,
+                f.weekly_wages,
+                p.projection.wages,
+                f.weekly_wages * f.wage_divisor,
+                p.projection.wages * f.wage_divisor,
+                f.weekly_running,
+                p.projection.running,
+                p.skipped
+            );
+            if args.get(2).is_some() {
+                match s.apply(&c)? {
+                    Some((backup, count)) => {
+                        println!("Saved {count} fields; backup {}", backup.display())
+                    }
+                    None => println!("Already aligned"),
+                }
+            } else {
+                println!("Preview only; use --apply to save with backup.");
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if args.first().is_some_and(|a| a == "--reference") {
         let result = (|| -> Result<(), String> {
             let save = Save::open(Path::new(
@@ -930,6 +974,22 @@ impl eframe::App for App {
                             ui.separator();
                             ui.label(RichText::new(format!("Total / week: €{}",f.weekly_cost())).strong());
                         });
+                        ui.label(format!("Season wage bill: €{}",f.weekly_wages*f.wage_divisor));
+                        let mut recalc=self.cheats.clone();
+                        recalc.recalculate_wages=true;
+                        match s.wage_plan(&recalc) {
+                            Ok(plan)=>{
+                                ui.separator();
+                                ui.label(RichText::new("Recalculate wages").strong());
+                                ui.label(format!("Weekly wages: €{} → €{} | seasonal: €{} → €{}",f.weekly_wages,plan.projection.wages,f.weekly_wages*f.wage_divisor,plan.projection.wages*f.wage_divisor));
+                                ui.label(format!("Running costs: €{} → €{} | weekly total: €{} → €{}",f.weekly_running,plan.projection.running,f.weekly_cost(),plan.projection.total()));
+                                if plan.skipped>0 {ui.label(RichText::new(format!("{} special or unknown player wages kept unchanged.",plan.skipped)).color(Color32::YELLOW));}
+                                if ui.button(if self.cheats.recalculate_wages{"Undo wage recalculation"}else{"Recalculate all wages on Apply"}).clicked(){self.cheats.recalculate_wages=!self.cheats.recalculate_wages;}
+                                if self.cheats.recalculate_wages {ui.label(RichText::new("Payroll repair queued").color(Color32::LIGHT_GREEN));}
+                            }
+                            Err(e)=>{ui.label(RichText::new(format!("Wage repair unavailable: {e}")).color(Color32::YELLOW));}
+                        }
+                        ui.label(RichText::new("Standard career rules only. Price and form edits update affected wages automatically when supported. Past expenses and FFP records are not rewritten.").weak());
                         if let Some(p)=s.projection(&self.cheats) {
                             ui.horizontal_wrapped(|ui|{
                                 ui.label(format!("Forecast wages: €{}",p.wages));
@@ -1209,6 +1269,24 @@ impl eframe::App for App {
                                     "Financial protection will change gate divisor {} → {}.",
                                     f.divisor, divisor
                                 ));
+                            }
+                        }
+                    }
+                    if let Some(s) = &self.save {
+                        if s.automatic_wages(&self.cheats) {
+                            match s.wage_plan(&self.cheats) {
+                                Ok(p) => {
+                                    ui.label(format!(
+                                        "Wages after Apply: €{}/week; {} special wages unchanged.",
+                                        p.projection.wages, p.skipped
+                                    ));
+                                }
+                                Err(e) => {
+                                    ui.label(
+                                        RichText::new(format!("Wages will remain unchanged: {e}"))
+                                            .color(Color32::YELLOW),
+                                    );
+                                }
                             }
                         }
                     }

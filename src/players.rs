@@ -158,6 +158,49 @@ pub fn actual_value(code: i64, form: Option<i64>, flags: i64) -> Option<i64> {
     let form = form.unwrap_or(0).clamp(-100, 100) * (if flags & 1 != 0 { 2 } else { 1 });
     Some(tier_k((base + form / d).clamp(1, 80) as usize) * 1000)
 }
+// Stock United wage valuation: signed form bytes, including reserve/trialist
+// modifiers stored separately by file slot. The regular price is the divisor index.
+pub fn wage_base_k(
+    code: i64,
+    form: Option<i64>,
+    flags: i64,
+    modifier: Option<i64>,
+) -> Option<(i64, i64)> {
+    let base = *VALUE_TIERS.get(usize::try_from(code).ok()?)? as i64;
+    let raw = form.filter(|v| (-128..=255).contains(v))?;
+    let byte = raw as u8;
+    if flags & 2 != 0 {
+        return None;
+    } // preserve loan-specific pay
+    let (form, percent) = match byte {
+        154 | 155 => {
+            let m = modifier.filter(|v| (-128..=255).contains(v))? as u8 as i8 as i64;
+            (m * 2, if byte == 154 { 66 } else { 33 })
+        }
+        _ => {
+            let n = byte as i8 as i64;
+            if !(-100..=100).contains(&n) {
+                return None;
+            }
+            (n * if flags & 1 != 0 { 2 } else { 1 }, 100)
+        }
+    };
+    let divisor = match code {
+        0..=11 => 4,
+        12..=17 => 5,
+        18..=19 => 6,
+        20..=28 => 7,
+        29..=34 => 8,
+        35..=37 => 9,
+        38..=39 => 10,
+        40..=42 => 12,
+        _ => 15,
+    };
+    Some((
+        tier_k((base + form / divisor).clamp(1, 80) as usize),
+        percent,
+    ))
+}
 pub fn money(value: i64) -> String {
     if value < 1_000_000 {
         format!("€{}K", value / 1000)

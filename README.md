@@ -18,6 +18,25 @@ The tested save folder is `~/Library/Application Support/SWOSU/save`; older buil
 
 ## Features
 
+### Wage synchronization (0.5.2)
+
+The Finances tab shows weekly and seasonal wages and previews **Recalculate all wages on Apply**.
+Use it to realign an existing career after restoring or lowering player prices. Price and ordinary
+form edits automatically synchronize the affected players when the standard payroll layout is supported.
+The editor uses the game's integer wage formula, including form, reserve and trialist discounts, and
+updates the cached weekly wages by file slot, total wages, team value and running costs together.
+Already-paid expenses, balances and FFP history are left unchanged. FFP's forward wage bill is based on
+weekly wages multiplied by the saved wage scaling divisor.
+
+This supports default SWOS United career parameters only. Loan/unknown wage states are preserved;
+special squad extras/B-team layouts, inconsistent slot mappings and detectable nonstandard running costs
+are not repaired automatically. The UI reports when synchronization cannot be performed. Custom career
+mods may use different rates even if their saved values look standard. Check the result in-game on a
+disposable copy before editing your main career.
+
+CLI: `swos-career-editor --recalculate-wages FILE.CAR` previews; append `--apply` to save with a backup.
+
+
 ### Original player reference, restore and tabs (0.5.1)
 
 The editor automatically loads the cached [SWOS United 2026/27 database](https://swosunited.com/world26-27/swos-database-2627.xlsx)
@@ -148,7 +167,7 @@ The included `.github/workflows/build.yml` builds and tests on native macOS, Lin
 ## Releases and license
 
 All pushes to main and pull requests build and run tests. Pushing a version tag
-matching Cargo.toml (for example `v0.5.1`) builds Linux x86_64, Windows x86_64,
+matching Cargo.toml (for example `v0.5.2`) builds Linux x86_64, Windows x86_64,
 macOS Apple Silicon and macOS Intel in parallel. Once all four jobs succeed,
 the publish job attaches the archives and SHA256 checksums to a GitHub Release.
 Version-specific release notes can be written to `.github/release-notes/vX.Y.Z.md`. Publishing uses these notes when present; updating the notes for the current version on main also updates the published description without replacing its downloads.

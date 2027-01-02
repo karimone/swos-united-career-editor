@@ -1,7 +1,7 @@
 use crate::boost::{Benchmarks, Peer};
 use crate::json::{self, Node, Result};
 use crate::{
-    finance::{Finance, Projection},
+    finance::{self, Finance, Projection, WagePlan},
     players,
 };
 use std::{
@@ -51,6 +51,7 @@ pub struct Cheats {
     pub recover_players: std::collections::BTreeSet<usize>,
     pub reset_form_players: std::collections::BTreeSet<usize>,
     pub weekly_cost_limit: Option<i64>,
+    pub recalculate_wages: bool,
 }
 impl Player {
     pub fn unavailable(&self) -> bool {
@@ -305,8 +306,113 @@ impl Save {
                 players::forecast_value(price, form, p.flags)
             }))
     }
+    // Wage cache is indexed by physical file slot, not the displayed lineup order.
+    // Refuse ambiguous layouts rather than assigning a salary to the wrong player.
+    pub fn wage_plan(&self, c: &Cheats) -> Result<WagePlan> {
+        let f = self.finance.ok_or("Club finances are unavailable")?;
+        let scalars = field(&self.root, "career_scalars")?;
+        if int(scalars, "is_national_team", &self.source)? != 0 {
+            return Err("National teams do not have wages".into());
+        }
+        for (key, list) in [("squad_extras", "left"), ("b_team", "called")] {
+            let a = arr(field(&self.root, key)?, list)?;
+            if !a.is_empty() {
+                return Err("Special squad extras / B-team payroll is not supported".into());
+            }
+        }
+        let count = usize::try_from(int(scalars, "career_num_players", &self.source)?)
+            .map_err(|_| "Invalid squad count")?;
+        let nodes = player_nodes(&self.root, &self.source)?.0;
+        let active_slots: Vec<_> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, (n, _))| active(n))
+            .map(|(i, _)| i)
+            .collect();
+        let order = arr(scalars, "current_match_players")?;
+        let cache = arr(scalars, "weekly_wage_by_player_index")?;
+        if count != self.players.len() || order.len() < count || cache.len() != 32 || count > 32 {
+            return Err("Unsupported or incomplete wage cache".into());
+        }
+        let mut listed = order[..count]
+            .iter()
+            .map(|n| {
+                n.int(&self.source)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or("Invalid squad slot")
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        listed.sort_unstable();
+        if listed != active_slots || listed.iter().any(|&i| i >= cache.len()) {
+            return Err("Squad slot mapping is inconsistent; wages were not changed".into());
+        }
+        let old = cache
+            .iter()
+            .map(|n| {
+                n.int(&self.source)
+                    .filter(|v| (0..=65535).contains(v))
+                    .ok_or("Invalid stored wage")
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if active_slots.iter().map(|&i| old[i]).sum::<i64>() != f.weekly_wages {
+            return Err("Stored wage total does not match squad cache".into());
+        }
+        if finance::stock_running(f.total, f.wage_divisor) != Some(f.weekly_running) {
+            return Err("Nonstandard running costs or career parameters; automatic wage repair is not supported".into());
+        }
+        let modifiers = scalars.get("player_form_modifiers").and_then(Node::array);
+        let mut changes = Vec::new();
+        let mut skipped = 0;
+        let mut wages = 0;
+        for (i, &slot) in active_slots.iter().enumerate() {
+            let p = &self.players[i];
+            let price = c.player_edits.get(&i).map_or(p.price, |e| e.price);
+            let form = if (c.reset_form || c.reset_form_players.contains(&i))
+                && players::form_can_reset(p.form, p.flags)
+            {
+                Some(0)
+            } else {
+                p.form
+            };
+            let requested = c.recalculate_wages || price != p.price || form != p.form;
+            let mut wage = old[slot];
+            if requested {
+                let modifier = modifiers
+                    .and_then(|a| a.get(slot))
+                    .and_then(|v| v.int(&self.source));
+                if let Some((base, pct)) = players::wage_base_k(price, form, p.flags, modifier) {
+                    wage = finance::stock_wage(base, pct, f.wage_divisor)
+                        .ok_or("Proposed wage exceeds supported game limits")?;
+                } else {
+                    skipped += 1;
+                }
+            }
+            if wage != old[slot] {
+                changes.push((slot, wage));
+            }
+            wages += wage;
+        }
+        let total = wages
+            .checked_mul(f.wage_divisor)
+            .ok_or("Team value overflow")?;
+        let running = finance::stock_running(total, f.wage_divisor)
+            .ok_or("Team value exceeds safe running-cost range")?;
+        Ok(WagePlan {
+            changes,
+            projection: Projection {
+                wages,
+                running,
+                team_value: total,
+            },
+            skipped,
+        })
+    }
+    pub fn automatic_wages(&self, c: &Cheats) -> bool {
+        self.finance.is_some() && self.financial_changes(c)
+    }
     fn financial_changes(&self, c: &Cheats) -> bool {
-        c.reset_form
+        c.recalculate_wages
+            || c.reset_form
             || !c.reset_form_players.is_empty()
             || c.player_edits
                 .iter()
@@ -315,7 +421,10 @@ impl Save {
     pub fn safe_divisor(&self, c: &Cheats) -> Option<i64> {
         let f = self.finance?;
         let projected = if self.financial_changes(c) {
-            self.projection(c).map_or(f.total, |p| p.team_value)
+            self.projection(c).map_or(f.total, |p| p.team_value).max(
+                self.wage_plan(c)
+                    .map_or(f.total, |p| p.projection.team_value),
+            )
         } else {
             f.total
         };
@@ -399,6 +508,30 @@ impl Save {
                     return Err("Financial safety divisor is out of range".into());
                 }
                 p.set(scalars, "team_value_divisor", divisor)?;
+            }
+        }
+        if c.recalculate_wages || self.automatic_wages(c) {
+            match self.wage_plan(c) {
+                Ok(plan) => {
+                    if let (Some(cap), Some(f)) = (c.weekly_cost_limit, self.finance) {
+                        if plan.projection.total() > cap
+                            && plan.projection.total() > f.weekly_cost()
+                        {
+                            return Err(
+                                "Recalculated weekly costs exceed the selected budget".into()
+                            );
+                        }
+                    }
+                    let cache = arr(scalars, "weekly_wage_by_player_index")?;
+                    for (slot, wage) in plan.changes {
+                        p.set_node(&cache[slot], wage)?;
+                    }
+                    p.set(scalars, "weekly_player_wages", plan.projection.wages)?;
+                    p.set(scalars, "total_team_value", plan.projection.team_value)?;
+                    p.set(scalars, "weekly_running_costs", plan.projection.running)?;
+                }
+                Err(err) if c.recalculate_wages => return Err(err),
+                Err(_) => {} // legacy/unsupported saves: UI reports no automatic synchronization
             }
         }
         if let Some(b) = c.balance {
@@ -637,10 +770,10 @@ struct Patch<'a> {
 }
 impl Patch<'_> {
     fn set(&mut self, n: &Node, k: &str, v: i64) -> Result<()> {
-        let field = field(n, k)?;
-        let old = field
-            .int(self.source)
-            .ok_or_else(|| format!("Invalid integer: {k}"))?;
+        self.set_node(field(n, k)?, v)
+    }
+    fn set_node(&mut self, field: &Node, v: i64) -> Result<()> {
+        let old = field.int(self.source).ok_or("Invalid integer field")?;
         if old != v {
             self.changes.insert(field.span.start, (field.span.end, v));
         }
@@ -784,6 +917,90 @@ mod tests {
             .unwrap(),
             1
         );
+    }
+    fn wage_fixture() -> String {
+        let mut slots = vec!["1000", "1000"];
+        slots.resize(32, "0");
+        let extra = format!(
+            r#""new_balance":3000000,"total_team_value":144000,"team_value_divisor":43,"wage_scaling_divisor":72,"weekly_player_wages":2000,"weekly_running_costs":5000,"career_num_players":2,"is_national_team":0,"weekly_wage_by_player_index":[{}],"current_match_players":[1,0]"#,
+            slots.join(",")
+        );
+        fixture()
+            .replace(r#""new_balance":3000000"#, &extra)
+            .replace(
+                r#""extra":"preserve me""#,
+                r#""extra":"preserve me","squad_extras":{"left":[]},"b_team":{"called":[]}"#,
+            )
+    }
+    #[test]
+    fn wage_repair_and_automatic_price_edit() {
+        let s = Save::from_source("test.CAR".into(), wage_fixture()).unwrap();
+        let c = Cheats {
+            recalculate_wages: true,
+            ..Default::default()
+        };
+        let plan = s.wage_plan(&c).unwrap();
+        // price 12, form -12: displayed band 24, 140K, stock wage 242.
+        assert_eq!(plan.changes, vec![(0, 242), (1, 242)]);
+        assert_eq!(plan.projection.wages, 484);
+        let n = Save::from_source("test.CAR".into(), s.render(&c).unwrap().0).unwrap();
+        assert_eq!(n.finance.unwrap().weekly_wages, 484);
+        assert_eq!(n.finance.unwrap().total, 34848);
+        assert_eq!(n.balance, s.balance);
+        assert_eq!(n.ffp, s.ffp);
+        assert_eq!(n.render(&c).unwrap().1, 0);
+        let mut edit = Cheats::default();
+        edit.player_edits.insert(
+            1,
+            PlayerEdit {
+                skills: s.players[1].skills,
+                price: 28,
+            },
+        );
+        let after = Save::from_source("test.CAR".into(), s.render(&edit).unwrap().0).unwrap();
+        assert_eq!(after.players[0].weekly_wage, Some(1000));
+        assert_ne!(after.players[1].weekly_wage, Some(1000));
+        assert_eq!(
+            after.finance.unwrap().weekly_wages,
+            after.players.iter().map(|p| p.weekly_wage.unwrap()).sum()
+        );
+        let invalid =
+            Save::from_source("test.CAR".into(), wage_fixture().replace("[1,0]", "[0,0]")).unwrap();
+        assert!(invalid.render(&c).is_err());
+    }
+    #[test]
+    fn real_wage_repair_if_provided() {
+        let Some(path) = std::env::var_os("SWOS_WAGE_TEST_SAVE") else {
+            return;
+        };
+        let s = Save::open(Path::new(&path)).unwrap();
+        let c = Cheats {
+            recalculate_wages: true,
+            ..Default::default()
+        };
+        let plan = s.wage_plan(&c).unwrap();
+        println!(
+            "{}: wages {} -> {}; annual {}; running {} -> {}; skipped {}",
+            s.club,
+            s.finance.unwrap().weekly_wages,
+            plan.projection.wages,
+            plan.projection.team_value,
+            s.finance.unwrap().weekly_running,
+            plan.projection.running,
+            plan.skipped
+        );
+        let (out, _) = s.render(&c).unwrap();
+        let n = Save::from_source("test.CAR".into(), out).unwrap();
+        assert_eq!(n.finance.unwrap().weekly_wages, plan.projection.wages);
+        assert_eq!(n.finance.unwrap().total, plan.projection.team_value);
+        assert_eq!(n.finance.unwrap().weekly_running, plan.projection.running);
+        assert_eq!(n.balance, s.balance);
+        assert_eq!(n.render(&c).unwrap().1, 0);
+        for (a, b) in s.players.iter().zip(&n.players) {
+            assert_eq!(a.price, b.price);
+            assert_eq!(a.skills, b.skills);
+            assert_eq!(a.form, b.form);
+        }
     }
     #[test]
     fn financial_repair_and_budget_regression() {
